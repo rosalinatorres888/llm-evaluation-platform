@@ -18,7 +18,7 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 
 # Import our modules (assuming they're in src/)
-from src.core.engine import MultiModelEvaluationEngine
+from src.core.engine import MultiModelEvaluationEngine, save_results_to_file
 from src.core.models import (
     ModelConfig, ModelProvider, PromptTemplate, 
     EvaluationCategory, ModelResponse, EvaluationResult
@@ -315,31 +315,15 @@ async def run_comprehensive_evaluation():
     
     return results, engine
 
-def analyze_results(results):
+def analyze_results(results, engine):
     """Analyze and visualize evaluation results"""
-    
+
     print("\n" + "="*60)
     print("📊 ANALYSIS & VISUALIZATION")
     print("="*60)
-    
-    # Convert results to DataFrame
-    data = []
-    for result in results:
-        for response in result.responses:
-            data.append({
-                'prompt_id': result.prompt_id,
-                'category': result.category.value,
-                'model': response.model,
-                'provider': response.provider.value,
-                'response_time': response.response_time,
-                'error': response.error,
-                'quality_score': result.scores.get(response.model, {}).get('overall', 0),
-                'bias_score': result.bias_analysis.get(response.model, {}).get('overall', 0),
-                'consensus_score': result.consensus_score,
-                'is_best': result.best_response == response.model
-            })
-    
-    df = pd.DataFrame(data)
+
+    # Delegate DataFrame construction to the engine to avoid duplication
+    df = engine.generate_report(results, "dataframe")
     
     # Performance Analysis
     print("\n📈 Performance Analysis")
@@ -411,16 +395,10 @@ def generate_reports(df, results):
     excel_path = report_gen.generate_excel_report("data/reports/evaluation_report.xlsx")
     print(f"   ✅ Excel report saved to: {excel_path}")
     
-    # Generate JSON results
+    # Generate JSON results (uses asdict for correct nested dataclass serialization)
     print("\n📊 Generating JSON results...")
     json_path = "data/reports/evaluation_results.json"
-    with open(json_path, 'w') as f:
-        json.dump(
-            [result.__dict__ for result in results],
-            f,
-            default=str,
-            indent=2
-        )
+    save_results_to_file(results, json_path)
     print(f"   ✅ JSON results saved to: {json_path}")
     
     # Generate Markdown summary
@@ -563,7 +541,7 @@ async def main():
             return
         
         # Analyze results
-        df, analyzer = analyze_results(results)
+        df, analyzer = analyze_results(results, engine)
         
         # Generate reports
         generate_reports(df, results)

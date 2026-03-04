@@ -76,30 +76,33 @@ class PerformanceAnalyzer:
         return metrics
     
     def get_model_rankings(self) -> pd.DataFrame:
-        """Generate model rankings across different metrics"""
-        rankings = []
-        
-        for model, stats in self.metrics.items():
-            if model != 'overall':
-                rankings.append({
-                    'model': model,
-                    'quality_rank': 0,  # Will be calculated
-                    'speed_rank': 0,
-                    'reliability_rank': 0,
-                    'overall_rank': 0
-                })
-        
-        rankings_df = pd.DataFrame(rankings)
-        
-        # Calculate ranks
-        rankings_df['quality_rank'] = rankings_df.index + 1  # Placeholder
-        rankings_df['speed_rank'] = rankings_df.index + 1
-        rankings_df['reliability_rank'] = rankings_df.index + 1
+        """Generate model rankings across quality, speed, and reliability"""
+        model_metrics = {
+            model: stats
+            for model, stats in self.metrics.items()
+            if model != 'overall'
+        }
+
+        if not model_metrics:
+            return pd.DataFrame(columns=['model', 'quality_rank', 'speed_rank', 'reliability_rank', 'overall_rank'])
+
+        rankings_df = pd.DataFrame([
+            {'model': model, **stats}
+            for model, stats in model_metrics.items()
+        ])
+
+        # rank() uses ascending=True by default; method='min' gives ties the same rank.
+        # Higher avg_quality is better → rank descending (negate to sort best first).
+        rankings_df['quality_rank'] = rankings_df['avg_quality'].rank(ascending=False, method='min').astype(int)
+        # Lower avg_response_time is better → rank ascending.
+        rankings_df['speed_rank'] = rankings_df['avg_response_time'].rank(ascending=True, method='min').astype(int)
+        # Lower error_rate is better → rank ascending.
+        rankings_df['reliability_rank'] = rankings_df['error_rate'].rank(ascending=True, method='min').astype(int)
         rankings_df['overall_rank'] = (
             rankings_df[['quality_rank', 'speed_rank', 'reliability_rank']].mean(axis=1)
-        ).rank().astype(int)
-        
-        return rankings_df.sort_values('overall_rank')
+        ).rank(method='min').astype(int)
+
+        return rankings_df[['model', 'quality_rank', 'speed_rank', 'reliability_rank', 'overall_rank']].sort_values('overall_rank')
     
     def statistical_comparison(self, metric: str = 'quality_score') -> Dict[str, Any]:
         """Perform statistical comparison between models"""
@@ -418,37 +421,37 @@ class AdvancedVisualizer:
     
     def create_timeline_analysis(self) -> go.Figure:
         """Create timeline analysis of response times"""
-        # Add index as pseudo-timestamp
-        self.df['evaluation_order'] = range(len(self.df))
-        
+        # Use a local copy so self.df is never mutated
+        plot_df = self.df.assign(evaluation_order=range(len(self.df)))
+
         fig = px.line(
-            self.df,
+            plot_df,
             x='evaluation_order',
             y='response_time',
             color='model',
             title="Response Time Timeline",
             labels={
                 'evaluation_order': 'Evaluation Sequence',
-                'response_time': 'Response Time (s)'
-            }
+                'response_time': 'Response Time (s)',
+            },
         )
-        
-        # Add rolling average
-        for model in self.df['model'].unique():
-            model_df = self.df[self.df['model'] == model].copy()
+
+        # Add rolling average per model
+        for model in plot_df['model'].unique():
+            model_df = plot_df[plot_df['model'] == model].copy()
             model_df['rolling_avg'] = model_df['response_time'].rolling(
                 window=5, center=True
             ).mean()
-            
+
             fig.add_trace(go.Scatter(
                 x=model_df['evaluation_order'],
                 y=model_df['rolling_avg'],
                 mode='lines',
                 name=f'{model} (avg)',
                 line=dict(dash='dash'),
-                showlegend=False
+                showlegend=False,
             ))
-        
+
         return fig
 
 class ReportGenerator:
@@ -457,12 +460,13 @@ class ReportGenerator:
     def __init__(
         self,
         results_df: pd.DataFrame,
-        bias_data: Optional[Dict] = None
+        bias_data: Optional[Dict] = None,
     ):
         self.df = results_df
         self.bias_data = bias_data
         self.analyzer = PerformanceAnalyzer(results_df)
         self.visualizer = AdvancedVisualizer(results_df)
+        self.cost_analyzer = CostAnalyzer()
         
     def generate_html_report(self, output_path: str = "evaluation_report.html"):
         """Generate interactive HTML report"""
@@ -630,8 +634,7 @@ class ReportGenerator:
             rankings.to_excel(writer, sheet_name='Rankings', index=False)
             
             # Cost analysis sheet
-            cost_analyzer = CostAnalyzer()
-            costs = cost_analyzer.cost_quality_analysis(self.df)
+            costs = self.cost_analyzer.cost_quality_analysis(self.df)
             costs.to_excel(writer, sheet_name='Cost Analysis', index=False)
         
         return output_path
@@ -642,11 +645,17 @@ class ReportGenerator:
 
 class StreamlitDashboard:
     """Interactive Streamlit dashboard for evaluation results"""
-    
-    def __init__(self, results_df: pd.DataFrame):
+
+    def __init__(
+        self,
+        results_df: pd.DataFrame,
+        bias_analyzer: Optional['BiasAnalyzer'] = None,
+    ):
         self.df = results_df
         self.analyzer = PerformanceAnalyzer(results_df)
         self.visualizer = AdvancedVisualizer(results_df)
+        self.bias_analyzer = bias_analyzer  # None → Bias tab shows an info message
+        self.cost_analyzer = CostAnalyzer()
     
     def run(self):
         """Run Streamlit dashboard"""
@@ -752,11 +761,11 @@ class StreamlitDashboard:
         
         with tab2:
             st.subheader("Bias Analysis")
-            
-            if hasattr(self, 'bias_analyzer'):
+
+            if self.bias_analyzer is not None:
                 bias_fig = self.visualizer.create_bias_heatmap(self.bias_analyzer)
                 st.plotly_chart(bias_fig, use_container_width=True)
-                
+
                 # Problematic biases
                 st.subheader("⚠️ Problematic Biases")
                 threshold = st.slider("Bias Threshold", 0.0, 1.0, 0.5)
@@ -765,24 +774,25 @@ class StreamlitDashboard:
                     st.dataframe(pd.DataFrame(problematic))
                 else:
                     st.success("No biases above threshold!")
+            else:
+                st.info("No bias data available. Pass a BiasAnalyzer instance to StreamlitDashboard to enable this tab.")
         
         with tab3:
             st.subheader("Cost Analysis")
-            
-            cost_analyzer = CostAnalyzer()
-            costs = cost_analyzer.calculate_costs(filtered_df)
-            
+
+            costs = self.cost_analyzer.calculate_costs(filtered_df)
+
             # Cost comparison chart
             fig = px.bar(
                 costs,
                 x='model',
                 y='total_cost',
-                title='Total Cost by Model'
+                title='Total Cost by Model',
             )
             st.plotly_chart(fig, use_container_width=True)
-            
+
             # Cost-quality analysis
-            cost_quality = cost_analyzer.cost_quality_analysis(filtered_df)
+            cost_quality = self.cost_analyzer.cost_quality_analysis(filtered_df)
             st.dataframe(cost_quality)
         
         with tab4:

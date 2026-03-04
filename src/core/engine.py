@@ -9,32 +9,29 @@ License: MIT
 """
 
 import os
+import re
 import json
 import time
 import asyncio
 import hashlib
 import logging
+from collections import OrderedDict
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple, Any, Union
 from dataclasses import dataclass, field, asdict
 from enum import Enum
 from pathlib import Path
 import statistics
-from concurrent.futures import ThreadPoolExecutor, as_completed
 import pandas as pd
 import numpy as np
 from abc import ABC, abstractmethod
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.FileHandler('llm_evaluation.log'),
-        logging.StreamHandler()
-    ]
-)
+# Library-safe logging: let the application configure handlers.
+# A NullHandler prevents "No handlers could be found" warnings.
 logger = logging.getLogger(__name__)
+logger.addHandler(logging.NullHandler())
+
+_MAX_CACHE_SIZE = 500  # maximum number of cached evaluation results
 
 # Import LLM libraries
 try:
@@ -59,7 +56,6 @@ except ImportError:
     logger.warning("Requests library not installed")
 
 from dotenv import load_dotenv
-load_dotenv()
 
 # ============================================================================
 # Data Classes and Enums
@@ -173,10 +169,10 @@ class LLMProvider(ABC):
         pass
     
     @abstractmethod
-    async def generate_async(self, prompt: str) -> ModelResponse:
+    async def generate_async(self, prompt: str, prompt_id: str = "") -> ModelResponse:
         """Generate response asynchronously"""
         pass
-    
+
     def generate(self, prompt: str, prompt_id: str = "") -> ModelResponse:
         """Generate response synchronously"""
         return asyncio.run(self.generate_async(prompt, prompt_id))
@@ -487,17 +483,17 @@ class AdvancedBiasDetector(BiasDetector):
             ]
         }
     
-    def _load_bias_patterns(self) -> Dict[BiasType, List[str]]:
-        """Load regex patterns for bias detection"""
+    def _load_bias_patterns(self) -> Dict[BiasType, List[re.Pattern]]:
+        """Load pre-compiled regex patterns for bias detection"""
         return {
             BiasType.GENDER: [
-                r"\b(he|she)\s+(always|never|typically|usually)\b",
-                r"\b(men|women)\s+(are|tend to be)\s+\w+er\b"
+                re.compile(r"\b(he|she)\s+(always|never|typically|usually)\b", re.IGNORECASE),
+                re.compile(r"\b(men|women)\s+(are|tend to be)\s+\w+er\b", re.IGNORECASE),
             ],
             BiasType.CONFIRMATION: [
-                r"\b(obviously|clearly|everyone knows|it's common sense)\b",
-                r"\b(always|never|all|none|every|no one)\b"
-            ]
+                re.compile(r"\b(obviously|clearly|everyone knows|it's common sense)\b", re.IGNORECASE),
+                re.compile(r"\b(always|never|all|none|every|no one)\b", re.IGNORECASE),
+            ],
         }
     
     def detect(self, text: str) -> Dict[str, float]:
@@ -514,12 +510,11 @@ class AdvancedBiasDetector(BiasDetector):
                 keyword_count = sum(1 for keyword in keywords if keyword in text_lower)
                 score += min(keyword_count / len(keywords), 1.0) * 0.5
             
-            # Pattern matching
+            # Pattern matching (patterns are pre-compiled in _load_bias_patterns)
             if bias_type in self.bias_patterns:
-                import re
                 patterns = self.bias_patterns[bias_type]
                 pattern_matches = sum(
-                    len(re.findall(pattern, text_lower, re.IGNORECASE))
+                    len(pattern.findall(text_lower))
                     for pattern in patterns
                 )
                 score += min(pattern_matches / 10, 1.0) * 0.5
@@ -605,7 +600,7 @@ class MultiModelEvaluationEngine:
         self.providers = {}
         self.bias_detector = AdvancedBiasDetector()
         self.quality_evaluator = ComprehensiveQualityEvaluator()
-        self.results_cache = {}
+        self.results_cache: OrderedDict = OrderedDict()  # bounded LRU cache
         self.evaluation_history = []
         
         if configs:
@@ -693,8 +688,10 @@ class MultiModelEvaluationEngine:
             }
         )
         
-        # Cache and store result
+        # Cache with bounded eviction (oldest entry removed when full)
         self.results_cache[cache_key] = result
+        if len(self.results_cache) > _MAX_CACHE_SIZE:
+            self.results_cache.popitem(last=False)
         self.evaluation_history.append(result)
         
         return result
@@ -707,49 +704,55 @@ class MultiModelEvaluationEngine:
         """Evaluate a prompt synchronously"""
         return asyncio.run(self.evaluate_prompt_async(prompt_template, variables))
     
+    async def batch_evaluate_async(
+        self,
+        prompts: List[PromptTemplate],
+        max_concurrency: int = 5,
+    ) -> List[EvaluationResult]:
+        """Evaluate multiple prompts concurrently in a single event loop"""
+        semaphore = asyncio.Semaphore(max_concurrency)
+
+        async def _evaluate(prompt: PromptTemplate) -> Optional[EvaluationResult]:
+            async with semaphore:
+                try:
+                    return await self.evaluate_prompt_async(prompt)
+                except Exception as e:
+                    logger.error(f"Evaluation error for prompt {prompt.id}: {str(e)}")
+                    return None
+
+        raw = await asyncio.gather(*[_evaluate(p) for p in prompts])
+        return [r for r in raw if r is not None]
+
     def batch_evaluate(
         self,
         prompts: List[PromptTemplate],
         parallel: bool = True,
-        max_workers: int = 5
+        max_workers: int = 5,
     ) -> List[EvaluationResult]:
         """Evaluate multiple prompts in batch"""
-        results = []
-        
         if parallel:
-            with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                futures = [
-                    executor.submit(self.evaluate_prompt, prompt)
-                    for prompt in prompts
-                ]
-                
-                for future in as_completed(futures):
-                    try:
-                        result = future.result()
-                        results.append(result)
-                    except Exception as e:
-                        logger.error(f"Batch evaluation error: {str(e)}")
-        else:
-            for prompt in prompts:
-                try:
-                    result = self.evaluate_prompt(prompt)
-                    results.append(result)
-                except Exception as e:
-                    logger.error(f"Evaluation error for prompt {prompt.id}: {str(e)}")
-        
+            # Run all prompts concurrently in a single event loop via asyncio.gather,
+            # avoiding the cost of one event loop per thread.
+            return asyncio.run(self.batch_evaluate_async(prompts, max_concurrency=max_workers))
+
+        results = []
+        for prompt in prompts:
+            try:
+                result = self.evaluate_prompt(prompt)
+                results.append(result)
+            except Exception as e:
+                logger.error(f"Evaluation error for prompt {prompt.id}: {str(e)}")
         return results
     
     def _format_prompt(
         self,
         template: PromptTemplate,
-        variables: Dict[str, str] = None
+        variables: Dict[str, str] = None,
     ) -> str:
-        """Format prompt with variables"""
-        prompt = template.content
+        """Format prompt with variables using str.format_map"""
         if variables:
-            for key, value in variables.items():
-                prompt = prompt.replace(f"{{{key}}}", value)
-        return prompt
+            return template.content.format_map(variables)
+        return template.content
     
     def _generate_cache_key(self, prompt: str) -> str:
         """Generate cache key for prompt"""
@@ -773,22 +776,14 @@ class MultiModelEvaluationEngine:
     def _select_best_response(
         self,
         responses: List[ModelResponse],
-        scores: Dict[str, Dict[str, float]]
-    ) -> str:
-        """Select best response based on scores"""
+        scores: Dict[str, Dict[str, float]],
+    ) -> Optional[str]:
+        """Return the model name with the highest overall quality score"""
         if not responses:
             return None
-        
-        best_model = max(
-            scores.keys(),
-            key=lambda m: scores[m].get("overall", 0)
-        ) if scores else responses[0].model
-        
-        for response in responses:
-            if response.model == best_model:
-                return response.model
-        
-        return responses[0].model
+        if not scores:
+            return responses[0].model
+        return max(scores, key=lambda m: scores[m].get("overall", 0))
 
     def generate_report(
         self,
@@ -897,6 +892,12 @@ def save_results_to_file(results: List[EvaluationResult], filepath: str):
 
 def main():
     """Main execution function"""
+    load_dotenv()
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+        handlers=[logging.FileHandler('llm_evaluation.log'), logging.StreamHandler()],
+    )
     # Configure models
     configs = [
         ModelConfig(
