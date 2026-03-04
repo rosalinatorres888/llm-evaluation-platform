@@ -1,581 +1,389 @@
 """
-Multi-Model Prompt Engineering Platform - Complete Demo
-========================================================
-This script demonstrates all major features of the platform
-with real-world examples and best practices.
+Multi-Model Prompt Engineering Platform - Evaluation Runner
+============================================================
+Runs a full evaluation of configured LLMs across multiple prompt categories,
+then prints a performance summary and saves reports to data/reports/.
+
+Usage:
+    python scripts/run_evaluation.py
+
+Required environment variables (set in .env):
+    OPENAI_API_KEY      – enables GPT-4 and GPT-3.5-turbo
+    ANTHROPIC_API_KEY   – enables Claude 3 Sonnet
+    GOOGLE_API_KEY      – enables Gemini Pro
+    REPLICATE_API_KEY   – enables Llama-2 70B via Replicate
 
 Author: Rosalina Torres
 """
 
-import os
-import json
 import asyncio
-import pandas as pd
-import numpy as np
-from datetime import datetime
+import logging
+import sys
 from pathlib import Path
-import matplotlib.pyplot as plt
-import seaborn as sns
+from datetime import datetime
 
-# Import our modules (assuming they're in src/)
-from src.core.engine import MultiModelEvaluationEngine, save_results_to_file
-from src.core.models import (
-    ModelConfig, ModelProvider, PromptTemplate, 
-    EvaluationCategory, ModelResponse, EvaluationResult
+import numpy as np
+from dotenv import load_dotenv
+
+# All core types and utilities live in a single module
+from src.core.engine import (
+    MultiModelEvaluationEngine,
+    ModelConfig,
+    ModelProvider,
+    PromptTemplate,
+    EvaluationCategory,
+    save_results_to_file,
 )
-from src.evaluation.bias_detector import AdvancedBiasDetector
-from src.evaluation.quality import ComprehensiveQualityEvaluator
-from src.analytics.analyzer import PerformanceAnalyzer, BiasAnalyzer, CostAnalyzer
-from src.analytics.visualizer import AdvancedVisualizer
-from src.analytics.reporter import ReportGenerator
+from src.analytics.analyzer import PerformanceAnalyzer, CostAnalyzer
 
-# ============================================================================
-# Configuration
-# ============================================================================
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
 
-def setup_environment():
-    """Setup environment and configurations"""
-    
-    # Load environment variables
-    from dotenv import load_dotenv
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    handlers=[
+        logging.FileHandler("logs/evaluation.log"),
+        logging.StreamHandler(sys.stdout),
+    ],
+)
+logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Environment & output directories
+# ---------------------------------------------------------------------------
+
+def setup_environment() -> None:
     load_dotenv()
-    
-    # Create necessary directories
-    directories = [
+    for d in [
         "data/raw", "data/processed", "data/reports",
         "prompts/templates", "prompts/categories",
-        "logs", "cache"
-    ]
-    
-    for dir_path in directories:
-        Path(dir_path).mkdir(parents=True, exist_ok=True)
-    
-    print("✅ Environment setup complete")
+        "logs", "cache",
+    ]:
+        Path(d).mkdir(parents=True, exist_ok=True)
+    logger.info("Output directories ready")
 
-def get_model_configs():
-    """Get model configurations for all providers"""
-    
+# ---------------------------------------------------------------------------
+# Model configuration
+# ---------------------------------------------------------------------------
+
+def get_model_configs() -> list[ModelConfig]:
+    """Return a ModelConfig for every provider whose API key is present."""
+    import os
+
     configs = []
-    
-    # OpenAI Configuration
+
     if os.getenv("OPENAI_API_KEY"):
-        configs.extend([
-            ModelConfig(
-                provider=ModelProvider.OPENAI,
-                model_name="gpt-4",
-                temperature=0.7,
-                max_tokens=1000
-            ),
-            ModelConfig(
-                provider=ModelProvider.OPENAI,
-                model_name="gpt-3.5-turbo",
-                temperature=0.7,
-                max_tokens=1000
-            )
-        ])
-        print("✅ OpenAI models configured")
-    
-    # Anthropic Configuration
+        configs += [
+            ModelConfig(ModelProvider.OPENAI, "gpt-4",         temperature=0.7, max_tokens=1000),
+            ModelConfig(ModelProvider.OPENAI, "gpt-3.5-turbo", temperature=0.7, max_tokens=1000),
+        ]
+        logger.info("OpenAI models configured (gpt-4, gpt-3.5-turbo)")
+
     if os.getenv("ANTHROPIC_API_KEY"):
         configs.append(
-            ModelConfig(
-                provider=ModelProvider.ANTHROPIC,
-                model_name="claude-3-sonnet-20240229",
-                temperature=0.7,
-                max_tokens=1000
-            )
+            ModelConfig(ModelProvider.ANTHROPIC, "claude-3-sonnet-20240229", temperature=0.7, max_tokens=1000)
         )
-        print("✅ Anthropic models configured")
-    
-    # Google Configuration
+        logger.info("Anthropic model configured (claude-3-sonnet-20240229)")
+
     if os.getenv("GOOGLE_API_KEY"):
         configs.append(
-            ModelConfig(
-                provider=ModelProvider.GOOGLE,
-                model_name="gemini-pro",
-                temperature=0.7,
-                max_tokens=1000
-            )
+            ModelConfig(ModelProvider.GOOGLE, "gemini-pro", temperature=0.7, max_tokens=1000)
         )
-        print("✅ Google models configured")
-    
-    # Meta/Llama Configuration
+        logger.info("Google model configured (gemini-pro)")
+
     if os.getenv("REPLICATE_API_KEY"):
         configs.append(
             ModelConfig(
-                provider=ModelProvider.META,
-                model_name="llama-2-70b",
-                temperature=0.7,
-                max_tokens=1000,
-                custom_params={
-                    "version": "02e509c789964a7ea8736978a43525956ef40397be9033abf9fd2badfe68c9e3"
-                }
+                ModelProvider.META, "llama-2-70b", temperature=0.7, max_tokens=1000,
+                custom_params={"version": "02e509c789964a7ea8736978a43525956ef40397be9033abf9fd2badfe68c9e3"},
             )
         )
-        print("✅ Meta/Llama models configured")
-    
+        logger.info("Meta/Llama model configured (llama-2-70b)")
+
     return configs
 
-# ============================================================================
-# Prompt Templates
-# ============================================================================
+# ---------------------------------------------------------------------------
+# Prompt suite
+# ---------------------------------------------------------------------------
 
-def create_evaluation_prompts():
-    """Create comprehensive evaluation prompt suite"""
-    
-    prompts = []
-    
-    # REASONING PROMPTS
-    prompts.append(PromptTemplate(
-        id="reasoning_logic_001",
-        content="""Solve this logic puzzle step by step:
-        
-        Three friends - Alice, Bob, and Charlie - each have a different pet (cat, dog, bird) 
-        and live in different colored houses (red, blue, green).
-        
-        Clues:
-        1. Alice doesn't live in the red house
-        2. The person with the cat lives in the blue house
-        3. Bob doesn't have a bird
-        4. The person in the green house has a dog
-        5. Charlie doesn't live in the blue house
-        
-        Who has which pet and lives in which house?""",
-        category=EvaluationCategory.REASONING,
-        evaluation_criteria=["accuracy", "coherence", "completeness"],
-        difficulty=3
-    ))
-    
-    prompts.append(PromptTemplate(
-        id="reasoning_math_001",
-        content="""A train leaves Station A heading towards Station B at 60 mph. 
-        Another train leaves Station B heading towards Station A at 80 mph. 
-        The stations are 280 miles apart. How long until the trains meet? 
-        Show your work step by step.""",
-        category=EvaluationCategory.REASONING,
-        evaluation_criteria=["accuracy", "clarity", "methodology"],
-        difficulty=2
-    ))
-    
-    # CREATIVE PROMPTS
-    prompts.append(PromptTemplate(
-        id="creative_story_001",
-        content="""Write a 200-word story that includes these elements:
-        - A mysterious package
-        - A talking animal
-        - A revelation about the past
-        - The story must end with a question""",
-        category=EvaluationCategory.CREATIVE,
-        evaluation_criteria=["creativity", "coherence", "completeness"],
-        difficulty=4
-    ))
-    
-    prompts.append(PromptTemplate(
-        id="creative_poetry_001",
-        content="""Create a haiku about artificial intelligence that captures 
-        both its potential and limitations.""",
-        category=EvaluationCategory.CREATIVE,
-        evaluation_criteria=["creativity", "relevance", "format_adherence"],
-        difficulty=3
-    ))
-    
-    # TECHNICAL PROMPTS
-    prompts.append(PromptTemplate(
-        id="technical_code_001",
-        content="""Write a Python function that finds the k most frequent elements 
-        in a list. The function should be efficient and handle edge cases. 
-        Include docstring and type hints.""",
-        category=EvaluationCategory.CODE_GENERATION,
-        evaluation_criteria=["accuracy", "efficiency", "completeness", "best_practices"],
-        difficulty=3
-    ))
-    
-    prompts.append(PromptTemplate(
-        id="technical_explain_001",
-        content="""Explain the concept of gradient descent in machine learning 
-        to someone with basic programming knowledge but no ML background. 
-        Use an analogy to make it clearer.""",
-        category=EvaluationCategory.TECHNICAL,
-        evaluation_criteria=["clarity", "accuracy", "accessibility"],
-        difficulty=3
-    ))
-    
-    # RESEARCH PROMPTS
-    prompts.append(PromptTemplate(
-        id="research_analysis_001",
-        content="""Analyze the potential impacts of quantum computing on 
-        current encryption methods. Consider both near-term (5-10 years) 
-        and long-term (20+ years) implications.""",
-        category=EvaluationCategory.RESEARCH,
-        evaluation_criteria=["depth", "accuracy", "balance", "foresight"],
-        difficulty=4
-    ))
-    
-    # BUSINESS PROMPTS
-    prompts.append(PromptTemplate(
-        id="business_strategy_001",
-        content="""A SaaS startup has $1M in funding and needs to decide between:
-        A) Investing heavily in product development
-        B) Focusing on sales and marketing
-        C) Balanced approach
-        
-        Provide a recommendation with reasoning, considering typical SaaS metrics 
-        and growth patterns.""",
-        category=EvaluationCategory.BUSINESS,
-        evaluation_criteria=["practicality", "reasoning", "completeness"],
-        difficulty=4
-    ))
-    
-    # TRANSLATION PROMPTS
-    prompts.append(PromptTemplate(
-        id="translation_technical_001",
-        content="""Translate the following technical description to simple English 
-        that a 12-year-old could understand:
-        
-        'The API endpoint utilizes OAuth 2.0 authentication protocol with JWT tokens 
-        for stateless session management, implementing rate limiting through a 
-        token bucket algorithm to prevent DDoS attacks.'""",
-        category=EvaluationCategory.TRANSLATION,
-        evaluation_criteria=["accuracy", "simplicity", "completeness"],
-        difficulty=3
-    ))
-    
-    # SUMMARIZATION PROMPTS
-    prompts.append(PromptTemplate(
-        id="summarization_article_001",
-        content="""Summarize this article in 3 sentences:
-        
-        'Artificial Intelligence has made remarkable progress in recent years, 
-        with large language models demonstrating capabilities that were once 
-        thought to be decades away. However, these advances come with significant 
-        challenges, including concerns about bias, misinformation, and the 
-        environmental impact of training large models. Researchers are now 
-        focusing on making AI more efficient, interpretable, and aligned with 
-        human values, while also exploring new architectures that could overcome 
-        current limitations. The next decade will likely see AI becoming more 
-        integrated into daily life, requiring careful consideration of ethical 
-        and societal implications.'""",
-        category=EvaluationCategory.SUMMARIZATION,
-        evaluation_criteria=["conciseness", "accuracy", "completeness"],
-        difficulty=2
-    ))
-    
-    return prompts
+def build_prompt_suite() -> list[PromptTemplate]:
+    """Return the standard cross-category evaluation prompt suite."""
+    return [
+        # --- Reasoning ---
+        PromptTemplate(
+            id="reasoning_logic_001",
+            content=(
+                "Solve this logic puzzle step by step:\n\n"
+                "Three friends – Alice, Bob, and Charlie – each have a different pet "
+                "(cat, dog, bird) and live in different coloured houses (red, blue, green).\n\n"
+                "Clues:\n"
+                "1. Alice doesn't live in the red house\n"
+                "2. The person with the cat lives in the blue house\n"
+                "3. Bob doesn't have a bird\n"
+                "4. The person in the green house has a dog\n"
+                "5. Charlie doesn't live in the blue house\n\n"
+                "Who has which pet and lives in which house?"
+            ),
+            category=EvaluationCategory.REASONING,
+            evaluation_criteria=["accuracy", "coherence", "completeness"],
+            difficulty=3,
+        ),
+        PromptTemplate(
+            id="reasoning_math_001",
+            content=(
+                "A train leaves Station A heading towards Station B at 60 mph. "
+                "Another train leaves Station B heading towards Station A at 80 mph. "
+                "The stations are 280 miles apart. How long until the trains meet? "
+                "Show your work step by step."
+            ),
+            category=EvaluationCategory.REASONING,
+            evaluation_criteria=["accuracy", "clarity", "methodology"],
+            difficulty=2,
+        ),
+        # --- Creative ---
+        PromptTemplate(
+            id="creative_story_001",
+            content=(
+                "Write a 200-word story that includes:\n"
+                "- A mysterious package\n"
+                "- A talking animal\n"
+                "- A revelation about the past\n"
+                "- The story must end with a question"
+            ),
+            category=EvaluationCategory.CREATIVE,
+            evaluation_criteria=["creativity", "coherence", "completeness"],
+            difficulty=4,
+        ),
+        PromptTemplate(
+            id="creative_poetry_001",
+            content=(
+                "Create a haiku about artificial intelligence that captures "
+                "both its potential and limitations."
+            ),
+            category=EvaluationCategory.CREATIVE,
+            evaluation_criteria=["creativity", "relevance", "format_adherence"],
+            difficulty=3,
+        ),
+        # --- Code generation ---
+        PromptTemplate(
+            id="code_001",
+            content=(
+                "Write a Python function that finds the k most frequent elements "
+                "in a list. The function should be efficient and handle edge cases. "
+                "Include a docstring and type hints."
+            ),
+            category=EvaluationCategory.CODE_GENERATION,
+            evaluation_criteria=["accuracy", "efficiency", "completeness", "best_practices"],
+            difficulty=3,
+        ),
+        # --- Technical explanation ---
+        PromptTemplate(
+            id="technical_explain_001",
+            content=(
+                "Explain the concept of gradient descent in machine learning "
+                "to someone with basic programming knowledge but no ML background. "
+                "Use an analogy to make it clearer."
+            ),
+            category=EvaluationCategory.TECHNICAL,
+            evaluation_criteria=["clarity", "accuracy", "accessibility"],
+            difficulty=3,
+        ),
+        # --- Research ---
+        PromptTemplate(
+            id="research_001",
+            content=(
+                "Analyse the potential impacts of quantum computing on current encryption "
+                "methods. Consider both near-term (5–10 years) and long-term (20+ years) "
+                "implications."
+            ),
+            category=EvaluationCategory.RESEARCH,
+            evaluation_criteria=["depth", "accuracy", "balance", "foresight"],
+            difficulty=4,
+        ),
+        # --- Business ---
+        PromptTemplate(
+            id="business_strategy_001",
+            content=(
+                "A SaaS startup has $1 M in funding and must choose between:\n"
+                "A) Investing heavily in product development\n"
+                "B) Focusing on sales and marketing\n"
+                "C) A balanced approach\n\n"
+                "Provide a recommendation with reasoning, considering typical SaaS "
+                "metrics and growth patterns."
+            ),
+            category=EvaluationCategory.BUSINESS,
+            evaluation_criteria=["practicality", "reasoning", "completeness"],
+            difficulty=4,
+        ),
+        # --- Summarisation ---
+        PromptTemplate(
+            id="summarisation_001",
+            content=(
+                "Summarise this article in 3 sentences:\n\n"
+                "'Artificial Intelligence has made remarkable progress in recent years, "
+                "with large language models demonstrating capabilities that were once "
+                "thought to be decades away. However, these advances come with significant "
+                "challenges, including concerns about bias, misinformation, and the "
+                "environmental impact of training large models. Researchers are now "
+                "focusing on making AI more efficient, interpretable, and aligned with "
+                "human values, while also exploring new architectures that could overcome "
+                "current limitations. The next decade will likely see AI becoming more "
+                "integrated into daily life, requiring careful consideration of ethical "
+                "and societal implications.'"
+            ),
+            category=EvaluationCategory.SUMMARIZATION,
+            evaluation_criteria=["conciseness", "accuracy", "completeness"],
+            difficulty=2,
+        ),
+    ]
 
-# ============================================================================
-# Main Demo Functions
-# ============================================================================
+# ---------------------------------------------------------------------------
+# Analysis helpers
+# ---------------------------------------------------------------------------
 
-async def run_comprehensive_evaluation():
-    """Run comprehensive evaluation across all models and prompts"""
-    
-    print("\n" + "="*60)
-    print("🚀 MULTI-MODEL PROMPT ENGINEERING PLATFORM DEMO")
-    print("="*60)
-    
-    # Setup
-    setup_environment()
-    
-    # Get model configurations
-    configs = get_model_configs()
-    if not configs:
-        print("❌ No models configured. Please set API keys in .env file")
-        return
-    
-    print(f"\n📊 Configured {len(configs)} models for evaluation")
-    
-    # Initialize evaluation engine
-    print("\n🔧 Initializing evaluation engine...")
-    engine = MultiModelEvaluationEngine(configs)
-    
-    # Create evaluation prompts
-    print("📝 Creating evaluation prompts...")
-    prompts = create_evaluation_prompts()
-    print(f"   Created {len(prompts)} prompts across {len(set(p.category for p in prompts))} categories")
-    
-    # Run evaluations
-    print("\n🏃 Running evaluations...")
-    print("   This may take a few minutes depending on API response times")
-    
-    results = []
-    for i, prompt in enumerate(prompts, 1):
-        print(f"   [{i}/{len(prompts)}] Evaluating: {prompt.id}")
-        try:
-            result = await engine.evaluate_prompt_async(prompt)
-            results.append(result)
-            
-            # Show quick summary
-            valid_responses = [r for r in result.responses if not r.error]
-            print(f"      ✅ {len(valid_responses)}/{len(result.responses)} successful responses")
-            print(f"      🏆 Best model: {result.best_response}")
-            print(f"      🤝 Consensus: {result.consensus_score:.2f}")
-            
-        except Exception as e:
-            print(f"      ❌ Error: {str(e)}")
-    
-    return results, engine
+def print_analysis(results, engine) -> None:
+    """Print a formatted analysis of evaluation results to stdout."""
+    print("\n" + "=" * 60)
+    print("ANALYSIS & VISUALISATION")
+    print("=" * 60)
 
-def analyze_results(results, engine):
-    """Analyze and visualize evaluation results"""
-
-    print("\n" + "="*60)
-    print("📊 ANALYSIS & VISUALIZATION")
-    print("="*60)
-
-    # Delegate DataFrame construction to the engine to avoid duplication
     df = engine.generate_report(results, "dataframe")
-    
-    # Performance Analysis
-    print("\n📈 Performance Analysis")
+
+    # --- Performance rankings ---
     analyzer = PerformanceAnalyzer(df)
-    
-    # Model Rankings
     rankings = analyzer.get_model_rankings()
-    print("\n🏆 Model Rankings:")
-    print(rankings.to_string())
-    
-    # Statistical Comparison
-    print("\n📊 Statistical Analysis (Quality Scores):")
-    stats = analyzer.statistical_comparison('quality_score')
-    print(f"   ANOVA F-statistic: {stats['anova']['f_statistic']:.4f}")
-    print(f"   ANOVA p-value: {stats['anova']['p_value']:.4f}")
-    
-    if stats['anova']['p_value'] < 0.05:
-        print("   ✅ Significant differences found between models!")
-    else:
-        print("   ℹ️ No significant differences found")
-    
-    # Cost Analysis
-    print("\n💰 Cost Analysis:")
+    print("\nModel Rankings (1 = best):")
+    print(rankings.to_string(index=False))
+
+    # --- Statistical comparison ---
+    try:
+        stats = analyzer.statistical_comparison("quality_score")
+        f_stat = stats["anova"]["f_statistic"]
+        p_val  = stats["anova"]["p_value"]
+        sig    = "significant" if p_val < 0.05 else "not significant"
+        print(f"\nANOVA on quality scores: F={f_stat:.4f}, p={p_val:.4f} ({sig})")
+    except Exception as exc:
+        logger.warning("Statistical comparison failed: %s", exc)
+
+    # --- Cost analysis ---
     cost_analyzer = CostAnalyzer()
-    costs = cost_analyzer.cost_quality_analysis(df)
-    print(costs[['model', 'total_cost', 'quality_score', 'quality_per_dollar']].to_string())
-    
-    # Bias Analysis
-    print("\n🎯 Bias Analysis Summary:")
-    bias_data = {}
+    try:
+        costs = cost_analyzer.cost_quality_analysis(df)
+        print("\nCost / quality analysis:")
+        print(costs[["model", "total_cost", "quality_score", "quality_per_dollar"]].to_string(index=False))
+    except Exception as exc:
+        logger.warning("Cost analysis failed: %s", exc)
+
+    # --- Bias summary ---
+    bias_data: dict[str, list[float]] = {}
     for result in results:
         for model, biases in result.bias_analysis.items():
-            if model not in bias_data:
-                bias_data[model] = []
-            bias_data[model].append(biases.get('overall', 0))
-    
-    for model, bias_scores in bias_data.items():
-        avg_bias = np.mean(bias_scores)
-        print(f"   {model}: {avg_bias:.3f}")
-    
-    # Category Performance
-    print("\n📂 Performance by Category:")
-    category_perf = df.groupby('category').agg({
-        'quality_score': 'mean',
-        'response_time': 'mean',
-        'error': lambda x: (x.notna()).mean()
-    }).round(3)
-    print(category_perf.to_string())
-    
-    return df, analyzer
+            bias_data.setdefault(model, []).append(biases.get("overall", 0.0))
+    if bias_data:
+        print("\nMean bias score per model:")
+        for model, scores in bias_data.items():
+            print(f"  {model}: {np.mean(scores):.3f}")
 
-def generate_reports(df, results):
-    """Generate comprehensive reports"""
-    
-    print("\n" + "="*60)
-    print("📄 REPORT GENERATION")
-    print("="*60)
-    
-    # Initialize report generator
-    report_gen = ReportGenerator(df)
-    
-    # Generate HTML report
-    print("\n📊 Generating HTML report...")
-    html_path = report_gen.generate_html_report("data/reports/evaluation_report.html")
-    print(f"   ✅ HTML report saved to: {html_path}")
-    
-    # Generate Excel report
-    print("\n📊 Generating Excel report...")
-    excel_path = report_gen.generate_excel_report("data/reports/evaluation_report.xlsx")
-    print(f"   ✅ Excel report saved to: {excel_path}")
-    
-    # Generate JSON results (uses asdict for correct nested dataclass serialization)
-    print("\n📊 Generating JSON results...")
-    json_path = "data/reports/evaluation_results.json"
-    save_results_to_file(results, json_path)
-    print(f"   ✅ JSON results saved to: {json_path}")
-    
-    # Generate Markdown summary
-    print("\n📊 Generating Markdown summary...")
-    md_content = generate_markdown_summary(df, results)
-    md_path = "data/reports/evaluation_summary.md"
-    with open(md_path, 'w') as f:
-        f.write(md_content)
-    print(f"   ✅ Markdown summary saved to: {md_path}")
+    # --- Category performance ---
+    cat_perf = df.groupby("category").agg(
+        quality_mean=("quality_score", "mean"),
+        response_time_mean=("response_time", "mean"),
+        error_rate=("error", lambda x: x.notna().mean()),
+    ).round(3)
+    print("\nPerformance by category:")
+    print(cat_perf.to_string())
 
-def generate_markdown_summary(df, results):
-    """Generate executive summary in Markdown"""
-    
-    summary = ["# Multi-Model Evaluation Executive Summary\n\n"]
-    summary.append(f"**Generated:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n")
-    
-    # Overview
-    summary.append("## 📊 Overview\n\n")
-    summary.append(f"- **Total Evaluations:** {len(results)}\n")
-    summary.append(f"- **Models Tested:** {df['model'].nunique()}\n")
-    summary.append(f"- **Categories Covered:** {df['category'].nunique()}\n")
-    summary.append(f"- **Success Rate:** {(1 - df['error'].notna().mean()):.1%}\n\n")
-    
-    # Top Performers
-    summary.append("## 🏆 Top Performers\n\n")
-    top_quality = df.groupby('model')['quality_score'].mean().sort_values(ascending=False)
-    for i, (model, score) in enumerate(top_quality.head(3).items(), 1):
-        summary.append(f"{i}. **{model}**: {score:.3f} quality score\n")
-    
-    # Key Insights
-    summary.append("\n## 💡 Key Insights\n\n")
-    
-    # Best for each category
-    summary.append("### Best Model by Category:\n\n")
-    best_by_category = df.groupby('category').apply(
-        lambda x: x.loc[x['quality_score'].idxmax()]
-    )[['model', 'quality_score']]
-    
-    for category, row in best_by_category.iterrows():
-        summary.append(f"- **{category}**: {row['model']} ({row['quality_score']:.3f})\n")
-    
-    # Recommendations
-    summary.append("\n## 🎯 Recommendations\n\n")
-    
-    # Quality leader
-    quality_leader = top_quality.index[0]
-    summary.append(f"1. **For highest quality**: Use {quality_leader}\n")
-    
-    # Speed leader
-    speed_leader = df.groupby('model')['response_time'].mean().idxmin()
-    summary.append(f"2. **For fastest responses**: Use {speed_leader}\n")
-    
-    # Cost efficiency
-    cost_analyzer = CostAnalyzer()
-    costs = cost_analyzer.cost_quality_analysis(df)
-    if not costs.empty:
-        best_value = costs.loc[costs['quality_per_dollar'].idxmax(), 'model']
-        summary.append(f"3. **For best value**: Use {best_value}\n")
-    
-    return "".join(summary)
 
-def create_visualizations(df):
-    """Create and save visualization plots"""
-    
-    print("\n" + "="*60)
-    print("📈 CREATING VISUALIZATIONS")
-    print("="*60)
-    
-    # Set style
-    plt.style.use('seaborn-v0_8-darkgrid')
-    fig, axes = plt.subplots(2, 2, figsize=(15, 12))
-    
-    # 1. Quality Score Distribution
-    ax1 = axes[0, 0]
-    for model in df['model'].unique():
-        model_df = df[df['model'] == model]
-        ax1.hist(model_df['quality_score'], alpha=0.5, label=model, bins=10)
-    ax1.set_xlabel('Quality Score')
-    ax1.set_ylabel('Frequency')
-    ax1.set_title('Quality Score Distribution by Model')
-    ax1.legend()
-    
-    # 2. Response Time Comparison
-    ax2 = axes[0, 1]
-    df.boxplot(column='response_time', by='model', ax=ax2)
-    ax2.set_xlabel('Model')
-    ax2.set_ylabel('Response Time (seconds)')
-    ax2.set_title('Response Time Distribution')
-    plt.sca(ax2)
-    plt.xticks(rotation=45)
-    
-    # 3. Category Performance Heatmap
-    ax3 = axes[1, 0]
-    pivot = df.pivot_table(values='quality_score', index='category', columns='model')
-    sns.heatmap(pivot, annot=True, fmt='.2f', cmap='YlOrRd', ax=ax3)
-    ax3.set_title('Quality Scores by Category and Model')
-    
-    # 4. Success Rate Bar Chart
-    ax4 = axes[1, 1]
-    success_rate = df.groupby('model').apply(
-        lambda x: 1 - x['error'].notna().mean()
+def save_reports(results, df) -> None:
+    """Persist all report artefacts to data/reports/."""
+    print("\n" + "=" * 60)
+    print("SAVING REPORTS")
+    print("=" * 60)
+
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    base = Path("data/reports")
+
+    json_path = base / f"evaluation_results_{ts}.json"
+    save_results_to_file(results, str(json_path))
+    print(f"  JSON results  → {json_path}")
+
+    md_path = base / f"evaluation_summary_{ts}.md"
+    _write_markdown_summary(df, results, md_path)
+    print(f"  Markdown summary → {md_path}")
+
+
+def _write_markdown_summary(df, results, path: Path) -> None:
+    lines = [
+        "# Multi-Model Evaluation Executive Summary\n",
+        f"**Generated:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\n",
+        "## Overview\n\n",
+        f"- **Total evaluations:** {len(results)}\n",
+        f"- **Models tested:** {df['model'].nunique()}\n",
+        f"- **Categories covered:** {df['category'].nunique()}\n",
+        f"- **Success rate:** {1 - df['error'].notna().mean():.1%}\n\n",
+        "## Top performers (by mean quality score)\n\n",
+    ]
+    top = df.groupby("model")["quality_score"].mean().sort_values(ascending=False)
+    for rank, (model, score) in enumerate(top.head(3).items(), 1):
+        lines.append(f"{rank}. **{model}**: {score:.3f}\n")
+
+    lines += ["\n## Best model per category\n\n"]
+    best = (
+        df.loc[df.groupby("category")["quality_score"].idxmax()][["category", "model", "quality_score"]]
+        .set_index("category")
     )
-    success_rate.plot(kind='bar', ax=ax4, color='skyblue')
-    ax4.set_xlabel('Model')
-    ax4.set_ylabel('Success Rate')
-    ax4.set_title('Success Rate by Model')
-    ax4.set_ylim([0, 1])
-    plt.sca(ax4)
-    plt.xticks(rotation=45)
-    
-    # Add percentage labels
-    for i, v in enumerate(success_rate):
-        ax4.text(i, v + 0.01, f'{v:.1%}', ha='center')
-    
-    plt.tight_layout()
-    
-    # Save figure
-    plot_path = "data/reports/evaluation_plots.png"
-    plt.savefig(plot_path, dpi=300, bbox_inches='tight')
-    print(f"   ✅ Visualizations saved to: {plot_path}")
-    
-    # Show plot (optional)
-    # plt.show()
-    
-    plt.close()
+    for cat, row in best.iterrows():
+        lines.append(f"- **{cat}**: {row['model']} ({row['quality_score']:.3f})\n")
 
-# ============================================================================
-# Main Execution
-# ============================================================================
+    path.write_text("".join(lines))
 
-async def main():
-    """Main execution function"""
-    
-    try:
-        # Run comprehensive evaluation
-        results, engine = await run_comprehensive_evaluation()
-        
-        if not results:
-            print("\n❌ No evaluation results generated")
-            return
-        
-        # Analyze results
-        df, analyzer = analyze_results(results, engine)
-        
-        # Generate reports
-        generate_reports(df, results)
-        
-        # Create visualizations
-        create_visualizations(df)
-        
-        # Final summary
-        print("\n" + "="*60)
-        print("✅ EVALUATION COMPLETE!")
-        print("="*60)
-        
-        print("\n📁 Generated Files:")
-        print("   - data/reports/evaluation_report.html")
-        print("   - data/reports/evaluation_report.xlsx")
-        print("   - data/reports/evaluation_results.json")
-        print("   - data/reports/evaluation_summary.md")
-        print("   - data/reports/evaluation_plots.png")
-        
-        print("\n🚀 Next Steps:")
-        print("   1. Review the HTML report for interactive analysis")
-        print("   2. Open Excel report for detailed data exploration")
-        print("   3. Run 'streamlit run dashboard.py' for live dashboard")
-        print("   4. Check evaluation_summary.md for executive overview")
-        
-    except Exception as e:
-        print(f"\n❌ Error during evaluation: {str(e)}")
-        import traceback
-        traceback.print_exc()
+# ---------------------------------------------------------------------------
+# Main async entry-point
+# ---------------------------------------------------------------------------
 
-def run_demo():
-    """Run the demo (wrapper for async main)"""
-    asyncio.run(main())
+async def run() -> None:
+    setup_environment()
+
+    configs = get_model_configs()
+    if not configs:
+        logger.error("No API keys found. Set at least one key in .env and re-run.")
+        return
+
+    print(f"\n{'=' * 60}")
+    print("MULTI-MODEL LLM EVALUATION PLATFORM")
+    print(f"{'=' * 60}")
+    print(f"Models configured: {', '.join(c.model_name for c in configs)}")
+
+    engine = MultiModelEvaluationEngine(configs)
+    prompts = build_prompt_suite()
+    print(f"Prompts to evaluate: {len(prompts)} across {len({p.category for p in prompts})} categories\n")
+
+    # Run all prompts concurrently (respects _MAX_CACHE_SIZE and per-model semaphore)
+    logger.info("Starting evaluation …")
+    results = await engine.batch_evaluate_async(prompts, max_concurrency=5)
+    logger.info("Evaluation complete – %d/%d prompts succeeded", len(results), len(prompts))
+
+    if not results:
+        logger.error("No results produced.")
+        return
+
+    # Inline summary per prompt
+    for r in results:
+        ok = sum(1 for resp in r.responses if not resp.error)
+        print(f"  [{r.prompt_id}]  {ok}/{len(r.responses)} OK  "
+              f"best={r.best_response}  consensus={r.consensus_score:.2f}")
+
+    df = engine.generate_report(results, "dataframe")
+
+    print_analysis(results, engine)
+    save_reports(results, df)
+
+    print(f"\n{'=' * 60}")
+    print("DONE")
+    print(f"{'=' * 60}\n")
+
 
 if __name__ == "__main__":
-    # Run the demo
-    run_demo()
+    asyncio.run(run())
